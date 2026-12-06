@@ -1,0 +1,9 @@
+AIKON server on Railway (plain TCP, no card)
+1. railway.com -> sign in with GitHub.
+2. New Project -> Deploy from GitHub repo -> studyshelf. (No Root Directory needed.)
+3. Service -> Variables -> add PORT = 8080
+4. Service -> Settings -> Networking -> TCP Proxy -> internal port 8080
+5. Copy the address it shows (name.proxy.rlwy.net:NNNNN). Send it to Claude.
+Test in a phone browser: http://that-address/ shows "pong".
+
+First deploy builds whisper: several minutes. Railway free RAM is small; if voice fails, check logs for memory errors.
