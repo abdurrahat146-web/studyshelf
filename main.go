@@ -59,6 +59,77 @@ var (
 
 const histKeep = 16
 
+// ---- permanent storage: every message appended to DATA_DIR/chat.jsonl (put DATA_DIR on a Railway volume) ----
+var dataDir = env("DATA_DIR", "/data")
+
+type rec struct {
+	T    string `json:"t"`
+	Role string `json:"role"`
+	Text string `json:"text"`
+}
+
+func storePath() string { return filepath.Join(dataDir, "chat.jsonl") }
+
+func storeAppend(role, text string) {
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		log.Printf("store: %v", err)
+		return
+	}
+	f, err := os.OpenFile(storePath(), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		log.Printf("store: %v", err)
+		return
+	}
+	defer f.Close()
+	b, _ := json.Marshal(rec{time.Now().UTC().Format(time.RFC3339), role, text})
+	f.Write(append(b, '\n'))
+}
+
+func storeAll() []rec {
+	f, err := os.Open(storePath())
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	var out []rec
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 1<<20), 1<<20)
+	for sc.Scan() {
+		var r rec
+		if json.Unmarshal(sc.Bytes(), &r) == nil {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func storeText(last int) string {
+	all := storeAll()
+	if last > 0 && len(all) > last {
+		all = all[len(all)-last:]
+	}
+	var sb strings.Builder
+	for _, r := range all {
+		who := "You"
+		if r.Role != "user" {
+			who = "AI"
+		}
+		fmt.Fprintf(&sb, "[%s] %s: %s\n", r.T, who, r.Text)
+	}
+	return sb.String()
+}
+
+func loadMemory() {
+	all := storeAll()
+	if len(all) > histKeep {
+		all = all[len(all)-histKeep:]
+	}
+	for _, r := range all {
+		hist = append(hist, [2]string{r.Role, r.Text})
+	}
+	log.Printf("memory: loaded %d messages from %s", len(all), storePath())
+}
+
 func histSnapshot() [][2]string {
 	histMu.Lock()
 	defer histMu.Unlock()
@@ -183,6 +254,8 @@ func chat(q string) (string, error) {
 	if err == nil {
 		histAdd("user", q)
 		histAdd("assistant", ans)
+		storeAppend("user", q)
+		storeAppend("assistant", ans)
 	}
 	return ans, err
 }
@@ -271,6 +344,18 @@ func handle(c net.Conn) {
 		fmt.Fprint(c, ans)
 	case strings.HasPrefix(line, "GET "):
 		body := "pong from AIKON-VXP server " + time.Now().UTC().Format(time.RFC3339) + "\n"
+		if k := os.Getenv("EXPORT_KEY"); k != "" && strings.HasPrefix(line, "GET /export?key="+k) {
+			body = storeText(0)
+			if strings.Contains(line, "fmt=json") {
+				var sb strings.Builder
+				for _, r := range storeAll() {
+					b, _ := json.Marshal(r)
+					sb.Write(b)
+					sb.WriteByte('\n')
+				}
+				body = sb.String()
+			}
+		}
 		fmt.Fprintf(c, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
 	}
 }
@@ -280,6 +365,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	loadMemory()
 	log.Printf("AIKON-VXP server listening on %s", ln.Addr())
 	for {
 		c, err := ln.Accept()
