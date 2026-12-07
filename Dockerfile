@@ -14,7 +14,7 @@ RUN cmake -B build -DBUILD_SHARED_LIBS=OFF -DWHISPER_BUILD_TESTS=OFF && \
 RUN curl -L -o /ggml-tiny.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.bin
 
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg libgomp1 && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg libgomp1 ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY --from=gobuild /server /server
 COPY --from=whisper /w/build/bin/whisper-cli /opt/whisper/whisper-cli
 COPY --from=whisper /ggml-tiny.bin /opt/whisper/ggml-tiny.bin
