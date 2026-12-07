@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -43,9 +44,35 @@ var (
 
 	geminiKey   = os.Getenv("GEMINI_API_KEY")
 	geminiModel = env("GEMINI_MODEL", "gemini-2.5-flash")
+	customURL   = os.Getenv("CUSTOM_API_URL") // any OpenAI-compatible endpoint, e.g. https://host/v1/chat/completions
+	customKey   = os.Getenv("CUSTOM_API_KEY")
+	customModel = os.Getenv("CUSTOM_MODEL")
 	groqKey     = os.Getenv("GROQ_API_KEY")
 	groqModel   = env("GROQ_MODEL", "llama-3.3-70b-versatile")
 )
+
+// short rolling memory so follow-up messages make sense (one phone = one user)
+var (
+	histMu sync.Mutex
+	hist   [][2]string // {role, text}
+)
+
+const histKeep = 16
+
+func histSnapshot() [][2]string {
+	histMu.Lock()
+	defer histMu.Unlock()
+	return append([][2]string(nil), hist...)
+}
+
+func histAdd(role, text string) {
+	histMu.Lock()
+	defer histMu.Unlock()
+	hist = append(hist, [2]string{role, text})
+	if len(hist) > histKeep {
+		hist = hist[len(hist)-histKeep:]
+	}
+}
 
 const sysPrompt = "You are AIKON, a helpful assistant chatting with someone on a Nokia feature phone with a tiny screen. " +
 	"Reply in plain ASCII text only (no markdown, no emoji, no tables), concise: at most about 600 characters unless asked for more."
@@ -70,56 +97,94 @@ func postJSON(url string, hdr map[string]string, body any, out any) error {
 	return json.Unmarshal(raw, out)
 }
 
-// chat asks whichever free model has a key set (Groq first, then Gemini).
-func chat(q string) (string, error) {
-	switch {
-	case groqKey != "":
-		var out struct {
-			Choices []struct {
-				Message struct{ Content string } `json:"message"`
-			} `json:"choices"`
-		}
-		err := postJSON("https://api.groq.com/openai/v1/chat/completions",
-			map[string]string{"Authorization": "Bearer " + groqKey},
-			map[string]any{"model": groqModel, "max_tokens": 400, "messages": []map[string]string{
-				{"role": "system", "content": sysPrompt}, {"role": "user", "content": q}}}, &out)
-		if err != nil {
-			return "", err
-		}
-		if len(out.Choices) == 0 {
-			return "", fmt.Errorf("groq: empty reply")
-		}
-		return asciiOnly(out.Choices[0].Message.Content), nil
-	case geminiKey != "":
-		var out struct {
-			Candidates []struct {
-				Content struct {
-					Parts []struct{ Text string } `json:"parts"`
-				} `json:"content"`
-			} `json:"candidates"`
-		}
-		err := postJSON("https://generativelanguage.googleapis.com/v1beta/models/"+geminiModel+":generateContent",
-			map[string]string{"x-goog-api-key": geminiKey},
-			map[string]any{
-				"systemInstruction": map[string]any{"parts": []map[string]string{{"text": sysPrompt}}},
-				"contents":          []map[string]any{{"role": "user", "parts": []map[string]string{{"text": q}}}},
-				"generationConfig":  map[string]any{"maxOutputTokens": 400},
-			}, &out)
-		if err != nil {
-			return "", err
-		}
-		var sb strings.Builder
-		if len(out.Candidates) > 0 {
-			for _, p := range out.Candidates[0].Content.Parts {
-				sb.WriteString(p.Text)
-			}
-		}
-		if sb.Len() == 0 {
-			return "", fmt.Errorf("gemini: empty reply")
-		}
-		return asciiOnly(sb.String()), nil
+func openAIChat(url, key, model, q string) (string, error) {
+	msgs := []map[string]string{{"role": "system", "content": sysPrompt}}
+	for _, h := range histSnapshot() {
+		msgs = append(msgs, map[string]string{"role": h[0], "content": h[1]})
 	}
-	return "", fmt.Errorf("no key")
+	msgs = append(msgs, map[string]string{"role": "user", "content": q})
+	var out struct {
+		Choices []struct {
+			Message struct{ Content string } `json:"message"`
+		} `json:"choices"`
+	}
+	err := postJSON(url, map[string]string{"Authorization": "Bearer " + key},
+		map[string]any{"model": model, "max_tokens": 600, "messages": msgs}, &out)
+	if err != nil {
+		return "", err
+	}
+	if len(out.Choices) == 0 {
+		return "", fmt.Errorf("empty reply")
+	}
+	return asciiOnly(out.Choices[0].Message.Content), nil
+}
+
+func geminiChat(q string) (string, error) {
+	var contents []map[string]any
+	for _, h := range histSnapshot() {
+		role := "user"
+		if h[0] == "assistant" {
+			role = "model"
+		}
+		contents = append(contents, map[string]any{"role": role, "parts": []map[string]string{{"text": h[1]}}})
+	}
+	contents = append(contents, map[string]any{"role": "user", "parts": []map[string]string{{"text": q}}})
+	var out struct {
+		Candidates []struct {
+			Content struct {
+				Parts []struct{ Text string } `json:"parts"`
+			} `json:"content"`
+		} `json:"candidates"`
+	}
+	err := postJSON("https://generativelanguage.googleapis.com/v1beta/models/"+geminiModel+":generateContent",
+		map[string]string{"x-goog-api-key": geminiKey},
+		map[string]any{
+			"systemInstruction": map[string]any{"parts": []map[string]string{{"text": sysPrompt}}},
+			"contents":          contents,
+			"generationConfig":  map[string]any{"maxOutputTokens": 600},
+		}, &out)
+	if err != nil {
+		return "", err
+	}
+	var sb strings.Builder
+	if len(out.Candidates) > 0 {
+		for _, p := range out.Candidates[0].Content.Parts {
+			sb.WriteString(p.Text)
+		}
+	}
+	if sb.Len() == 0 {
+		return "", fmt.Errorf("empty reply")
+	}
+	return asciiOnly(sb.String()), nil
+}
+
+func haveBrain() bool { return customURL != "" || groqKey != "" || geminiKey != "" }
+
+// chat uses the custom endpoint if set, else Groq, else Gemini.
+func chat(q string) (string, error) {
+	if strings.EqualFold(q, "/new") {
+		histMu.Lock()
+		hist = nil
+		histMu.Unlock()
+		return "(memory cleared)", nil
+	}
+	var ans string
+	var err error
+	switch {
+	case customURL != "":
+		ans, err = openAIChat(customURL, customKey, customModel, q)
+	case groqKey != "":
+		ans, err = openAIChat("https://api.groq.com/openai/v1/chat/completions", groqKey, groqModel, q)
+	case geminiKey != "":
+		ans, err = geminiChat(q)
+	default:
+		return "", fmt.Errorf("no key")
+	}
+	if err == nil {
+		histAdd("user", q)
+		histAdd("assistant", ans)
+	}
+	return ans, err
 }
 
 // asciiOnly keeps printable ASCII so the phone's font can draw it.
@@ -190,7 +255,7 @@ func handle(c net.Conn) {
 	case strings.HasPrefix(line, "Q "):
 		q := strings.TrimSpace(line[2:])
 		log.Printf("chat message (%d chars)", len(q))
-		if groqKey == "" && geminiKey == "" {
+		if !haveBrain() {
 			fmt.Fprint(c, "(no AI key set on the server yet)")
 			return
 		}
