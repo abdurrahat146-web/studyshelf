@@ -1,19 +1,24 @@
 // AIKON-VXP server: raw TCP (no HTTP, no TLS) so a Nokia 210 can talk to it.
 //
 // First line from the phone decides what happens:
-//   "V <n>\n" + n bytes of AMR audio -> transcribed with whisper.cpp, text reply
-//   "Q <text>\n"                      -> chat message (no AI connected yet)
-//   "GET ..."                         -> tiny HTTP pong, for a browser check
+//
+//	"V <n>\n" + n bytes of AMR audio -> transcribed with whisper.cpp, text reply
+//	"Q <text>\n"                      -> chat message, answered by Gemini or Groq (free tiers)
+//	"GET ..."                         -> tiny HTTP pong, for a browser check
+//
 // The server replies with plain ASCII and closes the connection.
 package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,7 +40,87 @@ var (
 	whisperBin = env("WHISPER_BIN", "/opt/whisper/whisper-cli")
 	whisperMdl = env("WHISPER_MODEL", "/opt/whisper/ggml-tiny.bin")
 	ffmpegBin  = env("FFMPEG_BIN", "ffmpeg")
+
+	geminiKey   = os.Getenv("GEMINI_API_KEY")
+	geminiModel = env("GEMINI_MODEL", "gemini-2.5-flash")
+	groqKey     = os.Getenv("GROQ_API_KEY")
+	groqModel   = env("GROQ_MODEL", "llama-3.3-70b-versatile")
 )
+
+const sysPrompt = "You are AIKON, a helpful assistant chatting with someone on a Nokia feature phone with a tiny screen. " +
+	"Reply in plain ASCII text only (no markdown, no emoji, no tables), concise: at most about 600 characters unless asked for more."
+
+func postJSON(url string, hdr map[string]string, body any, out any) error {
+	b, _ := json.Marshal(body)
+	req, _ := http.NewRequest("POST", url, bytes.NewReader(b))
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
+	cl := &http.Client{Timeout: 60 * time.Second}
+	resp, err := cl.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != 200 {
+		return fmt.Errorf("http %d: %.200s", resp.StatusCode, raw)
+	}
+	return json.Unmarshal(raw, out)
+}
+
+// chat asks whichever free model has a key set (Groq first, then Gemini).
+func chat(q string) (string, error) {
+	switch {
+	case groqKey != "":
+		var out struct {
+			Choices []struct {
+				Message struct{ Content string } `json:"message"`
+			} `json:"choices"`
+		}
+		err := postJSON("https://api.groq.com/openai/v1/chat/completions",
+			map[string]string{"Authorization": "Bearer " + groqKey},
+			map[string]any{"model": groqModel, "max_tokens": 400, "messages": []map[string]string{
+				{"role": "system", "content": sysPrompt}, {"role": "user", "content": q}}}, &out)
+		if err != nil {
+			return "", err
+		}
+		if len(out.Choices) == 0 {
+			return "", fmt.Errorf("groq: empty reply")
+		}
+		return asciiOnly(out.Choices[0].Message.Content), nil
+	case geminiKey != "":
+		var out struct {
+			Candidates []struct {
+				Content struct {
+					Parts []struct{ Text string } `json:"parts"`
+				} `json:"content"`
+			} `json:"candidates"`
+		}
+		err := postJSON("https://generativelanguage.googleapis.com/v1beta/models/"+geminiModel+":generateContent",
+			map[string]string{"x-goog-api-key": geminiKey},
+			map[string]any{
+				"systemInstruction": map[string]any{"parts": []map[string]string{{"text": sysPrompt}}},
+				"contents":          []map[string]any{{"role": "user", "parts": []map[string]string{{"text": q}}}},
+				"generationConfig":  map[string]any{"maxOutputTokens": 400},
+			}, &out)
+		if err != nil {
+			return "", err
+		}
+		var sb strings.Builder
+		if len(out.Candidates) > 0 {
+			for _, p := range out.Candidates[0].Content.Parts {
+				sb.WriteString(p.Text)
+			}
+		}
+		if sb.Len() == 0 {
+			return "", fmt.Errorf("gemini: empty reply")
+		}
+		return asciiOnly(sb.String()), nil
+	}
+	return "", fmt.Errorf("no key")
+}
 
 // asciiOnly keeps printable ASCII so the phone's font can draw it.
 func asciiOnly(s string) string {
@@ -103,8 +188,22 @@ func handle(c net.Conn) {
 		log.Printf("voice %d bytes -> %q", n, text)
 		fmt.Fprint(c, text)
 	case strings.HasPrefix(line, "Q "):
-		log.Printf("chat message (%d chars), no AI connected", len(line)-2)
-		fmt.Fprint(c, "(no AI connected yet)")
+		q := strings.TrimSpace(line[2:])
+		log.Printf("chat message (%d chars)", len(q))
+		if groqKey == "" && geminiKey == "" {
+			fmt.Fprint(c, "(no AI key set on the server yet)")
+			return
+		}
+		ans, err := chat(q)
+		if err != nil {
+			log.Printf("chat error: %v", err)
+			fmt.Fprint(c, "(AI is busy, try again)")
+			return
+		}
+		if len(ans) > 900 {
+			ans = ans[:900]
+		}
+		fmt.Fprint(c, ans)
 	case strings.HasPrefix(line, "GET "):
 		body := "pong from AIKON-VXP server " + time.Now().UTC().Format(time.RFC3339) + "\n"
 		fmt.Fprintf(c, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
