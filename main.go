@@ -155,7 +155,7 @@ func postJSON(url string, hdr map[string]string, body any, out any) error {
 	for k, v := range hdr {
 		req.Header.Set(k, v)
 	}
-	cl := &http.Client{Timeout: 60 * time.Second}
+	cl := &http.Client{Timeout: 170 * time.Second} // self-hosted CPU model can be slow
 	resp, err := cl.Do(req)
 	if err != nil {
 		return err
