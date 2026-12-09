@@ -229,9 +229,30 @@ func geminiChat(q string) (string, error) {
 	return asciiOnly(sb.String()), nil
 }
 
-func haveBrain() bool { return customURL != "" || groqKey != "" || geminiKey != "" }
+const localBrainURL = "http://aikon-brain.railway.internal:8080/v1/chat/completions"
 
-// chat uses the custom endpoint if set, else Groq, else Gemini.
+// each configured brain, tried in order; the self-hosted one always goes last as a
+// free, no-account fallback that can't be rate-limited or retired out from under us.
+func brains() []func(string) (string, error) {
+	var bs []func(string) (string, error)
+	if customURL != "" {
+		bs = append(bs, func(q string) (string, error) { return openAIChat(customURL, customKey, customModel, q) })
+	}
+	if groqKey != "" {
+		bs = append(bs, func(q string) (string, error) {
+			return openAIChat("https://api.groq.com/openai/v1/chat/completions", groqKey, groqModel, q)
+		})
+	}
+	if geminiKey != "" {
+		bs = append(bs, geminiChat)
+	}
+	bs = append(bs, func(q string) (string, error) { return openAIChat(localBrainURL, "none", "qwen2.5-coder-1.5b", q) })
+	return bs
+}
+
+// chat tries each configured brain in turn, falling back to the self-hosted one
+// (always available, no account needed) if an outside free service is down,
+// rate-limited, or has retired the model we asked for.
 func chat(q string) (string, error) {
 	if strings.EqualFold(q, "/new") {
 		histMu.Lock()
@@ -241,15 +262,12 @@ func chat(q string) (string, error) {
 	}
 	var ans string
 	var err error
-	switch {
-	case customURL != "":
-		ans, err = openAIChat(customURL, customKey, customModel, q)
-	case groqKey != "":
-		ans, err = openAIChat("https://api.groq.com/openai/v1/chat/completions", groqKey, groqModel, q)
-	case geminiKey != "":
-		ans, err = geminiChat(q)
-	default:
-		return "", fmt.Errorf("no key")
+	for _, b := range brains() {
+		ans, err = b(q)
+		if err == nil {
+			break
+		}
+		log.Printf("brain failed, trying next: %v", err)
 	}
 	if err == nil {
 		histAdd("user", q)
@@ -328,10 +346,6 @@ func handle(c net.Conn) {
 	case strings.HasPrefix(line, "Q "):
 		q := strings.TrimSpace(line[2:])
 		log.Printf("chat message (%d chars)", len(q))
-		if !haveBrain() {
-			fmt.Fprint(c, "(no AI key set on the server yet)")
-			return
-		}
 		ans, err := chat(q)
 		if err != nil {
 			log.Printf("chat error: %v", err)
