@@ -13,6 +13,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -22,6 +24,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -117,6 +120,92 @@ func storeText(last int) string {
 		fmt.Fprintf(&sb, "[%s] %s: %s\n", r.T, who, r.Text)
 	}
 	return sb.String()
+}
+
+// ---- generated files: any fenced code block in an AI reply (```html ... ```, say) is
+// saved under DATA_DIR/files and handed back as a link the phone's browser can open ----
+var publicURL = os.Getenv("PUBLIC_URL") // e.g. http://metro.proxy.rlwy.net:14098, no trailing slash
+
+type fileRec struct {
+	ID    string `json:"id"`
+	Ext   string `json:"ext"`
+	Lang  string `json:"lang"`
+	Bytes int    `json:"bytes"`
+	T     string `json:"t"`
+}
+
+func filesDir() string { return filepath.Join(dataDir, "files") }
+
+func extFor(lang string) string {
+	switch strings.ToLower(lang) {
+	case "html", "htm":
+		return "html"
+	case "css":
+		return "css"
+	case "js", "javascript":
+		return "js"
+	case "":
+		return "txt"
+	default:
+		return "txt"
+	}
+}
+
+func saveFile(lang, content string) (fileRec, error) {
+	if err := os.MkdirAll(filesDir(), 0o755); err != nil {
+		return fileRec{}, err
+	}
+	b := make([]byte, 4)
+	rand.Read(b)
+	id := hex.EncodeToString(b)
+	ext := extFor(lang)
+	if err := os.WriteFile(filepath.Join(filesDir(), id+"."+ext), []byte(content), 0o644); err != nil {
+		return fileRec{}, err
+	}
+	rec := fileRec{ID: id, Ext: ext, Lang: lang, Bytes: len(content), T: time.Now().UTC().Format(time.RFC3339)}
+	f, err := os.OpenFile(filepath.Join(dataDir, "files.jsonl"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err == nil {
+		b, _ := json.Marshal(rec)
+		f.Write(append(b, '\n'))
+		f.Close()
+	}
+	return rec, nil
+}
+
+func listFiles() []fileRec {
+	f, err := os.Open(filepath.Join(dataDir, "files.jsonl"))
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	var out []fileRec
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		var r fileRec
+		if json.Unmarshal(sc.Bytes(), &r) == nil {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+var fenceRE = regexp.MustCompile("(?s)```([a-zA-Z0-9]*)\\n(.*?)```")
+
+// extractFiles pulls fenced code blocks out of an AI reply, saves each as a file, and
+// replaces it with a short note + link so the tiny phone screen isn't flooded with code.
+func extractFiles(ans string) string {
+	return fenceRE.ReplaceAllStringFunc(ans, func(block string) string {
+		m := fenceRE.FindStringSubmatch(block)
+		lang, code := m[1], m[2]
+		rec, err := saveFile(lang, code)
+		if err != nil {
+			return "\n[could not save that file]\n"
+		}
+		if publicURL != "" {
+			return fmt.Sprintf("\n[file saved: %s/f/%s.%s]\n", publicURL, rec.ID, rec.Ext)
+		}
+		return fmt.Sprintf("\n[file saved (%d bytes), ask for the export link to get it]\n", rec.Bytes)
+	})
 }
 
 func loadMemory() {
@@ -352,13 +441,34 @@ func handle(c net.Conn) {
 			fmt.Fprint(c, "(AI is busy, try again)")
 			return
 		}
+		ans = extractFiles(ans)
 		if len(ans) > 900 {
 			ans = ans[:900]
 		}
 		fmt.Fprint(c, ans)
+	case strings.HasPrefix(line, "GET /f/"):
+		name := strings.TrimPrefix(strings.Fields(line)[1], "/f/")
+		data, err := os.ReadFile(filepath.Join(filesDir(), filepath.Base(name)))
+		if err != nil {
+			fmt.Fprint(c, "HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\nnot found")
+			return
+		}
+		ct := "text/plain"
+		switch {
+		case strings.HasSuffix(name, ".html") || strings.HasSuffix(name, ".htm"):
+			ct = "text/html"
+		case strings.HasSuffix(name, ".css"):
+			ct = "text/css"
+		case strings.HasSuffix(name, ".js"):
+			ct = "application/javascript"
+		}
+		fmt.Fprintf(c, "HTTP/1.1 200 OK\r\nContent-Type: %s; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", ct, len(data))
+		c.Write(data)
 	case strings.HasPrefix(line, "GET "):
 		body := "pong from AIKON-VXP server " + time.Now().UTC().Format(time.RFC3339) + "\n"
-		if k := os.Getenv("EXPORT_KEY"); k != "" && strings.HasPrefix(line, "GET /export?key="+k) {
+		k := os.Getenv("EXPORT_KEY")
+		switch {
+		case k != "" && strings.HasPrefix(line, "GET /export?key="+k):
 			body = storeText(0)
 			if strings.Contains(line, "fmt=json") {
 				var sb strings.Builder
@@ -369,6 +479,19 @@ func handle(c net.Conn) {
 				}
 				body = sb.String()
 			}
+		case k != "" && strings.HasPrefix(line, "GET /files?key="+k):
+			var sb strings.Builder
+			fs := listFiles()
+			fmt.Fprintf(&sb, "%d files made in this chat:\n\n", len(fs))
+			for i := len(fs) - 1; i >= 0; i-- {
+				r := fs[i]
+				link := r.ID + "." + r.Ext
+				if publicURL != "" {
+					link = publicURL + "/f/" + link
+				}
+				fmt.Fprintf(&sb, "[%s] %s (%d bytes) - %s\n", r.T, r.Lang, r.Bytes, link)
+			}
+			body = sb.String()
 		}
 		fmt.Fprintf(c, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(body), body)
 	}
