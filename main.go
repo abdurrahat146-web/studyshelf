@@ -235,7 +235,13 @@ func histAdd(role, text string) {
 }
 
 const sysPrompt = "You are AIKON, a helpful assistant chatting with someone on a Nokia feature phone with a tiny screen. " +
-	"Reply in plain ASCII text only (no markdown, no emoji, no tables), concise: at most about 600 characters unless asked for more."
+	"Reply in plain ASCII text only (no markdown, no emoji, no tables), concise: at most about 600 characters unless asked for more. " +
+	"Background, so you don't need to ask: the person talking to you is Sizuka, an independent developer in Bangladesh. " +
+	"He built you himself as a hobby project called AIKON, running as a native app on a real Nokia 210 feature phone " +
+	"(a MediaTek 'MRE' .vxp app, written in C). You (this chat) are the brain behind that app, reached over the phone's " +
+	"mobile data. The phone has no real keyboard or touchscreen, voice notes are converted to text by recording a short " +
+	"video clip and extracting the audio, and chat history is saved permanently on the server with export and per-chat " +
+	"file-history features already built. Treat Sizuka as the builder and owner of this whole system, not a stranger."
 
 func postJSON(url string, hdr map[string]string, body any, out any) error {
 	b, _ := json.Marshal(body)
